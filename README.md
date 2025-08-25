@@ -68,55 +68,6 @@ To evaluate, you must provide the path to the trained model and **the configurat
 python scripts/validate.py --model main_run/agent_pool/main_agent_iter_XXXX.pt --config main_run/config.yaml --games 200
 ```
 
-## 📋 Configuration
-
-The configuration files have been streamlined to only include parameters that are actively used by the program.
-
-### 🔧 Configuration Files
-
-**`configs/config_fast_test.yaml`** - Fast testing (100 iterations):
-```yaml
-training:
-  iterations: 100
-  batch_size: 512
-  learning_rate: 0.0003
-  gamma: 0.999
-  gae_lambda: 0.95
-  ppo_epsilon: 0.2
-  trinal_clip_delta1: 3
-  agent_pool_size: 8
-  k_best: 5
-  elo_k_factor: 32.0
-  elo_initial_rating: 1500.0
-  min_games_for_rating: 10
-  envs_per_thread: 32
-  eval_interval: 25
-  log_interval: 5
-
-model:
-  card_channels: 6
-  action_channels: 24
-  conv_channels: 64
-  num_resnet_blocks: 3
-  fc_hidden_sizes: [512, 256]
-  num_actions: 9
-  dropout_rate: 0.1
-
-environment:
-  starting_chips: 10000
-  big_blind: 100
-  small_blind: 50
-  normalize_rewards: true
-  reward_scale: 0.01
-
-paths:
-  checkpoints_dir: "checkpoints"
-  models_dir: "agent_pool"
-  logs_dir: "logs"
-
-hardware:
-  device: "cuda"
-```
 
 ## 📊 Expected Results
 
