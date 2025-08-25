@@ -16,6 +16,7 @@ setup(
         "pyyaml>=6.0",
         "matplotlib>=3.5.0",
         "seaborn>=0.11.0",
+        "gymnasium"
     ],
     extras_require={
         "dev": [
