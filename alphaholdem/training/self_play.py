@@ -188,12 +188,37 @@ class SelfPlayWorker:
                 experiences['action_masks'].append(action_mask_torch.clone())
                 experiences['players'].append(current_player)
 
-                # Placeholder for chips (will be filled after action)
+                # Track chips placed by each player for dynamic clipping
+                # Initialize with zero - will be updated after action is taken
                 experiences['chips_placed_player'].append(0.0)
                 experiences['chips_placed_opponent'].append(0.0)
 
             # Execute action
             (card_tensor, action_tensor), reward, done, info = self.env.step(action)
+
+            # Update chips placed information for dynamic clipping
+            if len(experiences['chips_placed_player']) > 0:
+                # Get total chips placed by each player from game state
+                game_state = self.env.game.get_game_state()
+
+                # Calculate total chips placed this hand (starting chips - current chips)
+                # But ensure values are positive and reasonable
+                starting_chips = self.env.starting_chips
+                current_stacks = game_state['player_stacks']
+
+                # Chips placed = max(0, starting_chips - current_chips)
+                # This represents how much each player has put into the pot
+                chips_placed_p0 = max(0, starting_chips - current_stacks[0])
+                chips_placed_p1 = max(0, starting_chips - current_stacks[1])
+
+                # Cap at reasonable values (max 2x starting chips for safety)
+                max_chips = starting_chips * 2
+                chips_placed_p0 = min(chips_placed_p0, max_chips)
+                chips_placed_p1 = min(chips_placed_p1, max_chips)
+
+                # Update the last entry with actual chip amounts
+                experiences['chips_placed_player'][-1] = float(chips_placed_p0)
+                experiences['chips_placed_opponent'][-1] = float(chips_placed_p1)
 
             # Store the dense reward for the main player's turn
             if current_player == main_player:
@@ -260,7 +285,8 @@ class SelfPlayTrainer:
             epsilon=self.config['training']['ppo_epsilon'],
             delta1=self.config['training']['trinal_clip_delta1'],
             entropy_coef=self.config['training']['entropy_coef'],
-            normalize_advantages=True  # Enable advantage normalization
+            normalize_advantages=False,  # FIXED: Disable advantage normalization per paper
+            reward_scale=self.config['environment']['reward_scale']  # Pass reward scale for dynamic clipping
         )
 
         self.gae_calculator = GAECalculator(
@@ -380,12 +406,38 @@ class SelfPlayTrainer:
 
             pbar_desc = f"Iter {iteration:4d}"
             if training_stats:
-                pbar_desc += f" | Loss: {training_stats.get('total_loss', 0):.2f}"
+                pbar_desc += f" | Loss: {training_stats.get('total_loss', 0):.3f}"
+                pbar_desc += f" | P: {training_stats.get('policy_loss', 0):.3f}"
+                pbar_desc += f" | V: {training_stats.get('value_loss', 0):.3f}"
+                pbar_desc += f" | E: {training_stats.get('entropy', 0):.3f}"
 
             pbar_desc += f" | Main ELO: {self.main_agent_elo:.0f}"
             pbar_desc += f" | Win Rate: {win_rate_iter:.0%}"
             pbar_desc += f" | Pool: {pool_stats['pool_size']}"
             pbar_desc += f" | Buffer: {buffer_stats['size']}"
+
+            # Enhanced logging for debugging
+            if training_stats and iteration % self.config['training']['log_interval'] == 0:
+                self.logger.info(f"=== Iteration {iteration} Detailed Stats ===")
+                self.logger.info(f"Loss Components - Total: {training_stats.get('total_loss', 0):.4f}, "
+                               f"Policy: {training_stats.get('policy_loss', 0):.4f}, "
+                               f"Value: {training_stats.get('value_loss', 0):.4f}, "
+                               f"Entropy: {training_stats.get('entropy', 0):.4f}")
+                self.logger.info(f"Advantage Stats - Mean: {training_stats.get('advantage_mean', 0):.4f}, "
+                               f"Std: {training_stats.get('advantage_std', 0):.4f}, "
+                               f"Min: {training_stats.get('advantage_min', 0):.4f}, "
+                               f"Max: {training_stats.get('advantage_max', 0):.4f}")
+                self.logger.info(f"Clipping Stats - δ2 (player): {training_stats.get('delta2_mean', 0):.4f}, "
+                               f"δ3 (opponent): {training_stats.get('delta3_mean', 0):.4f}")
+                self.logger.info(f"Returns - Mean: {training_stats.get('returns_mean', 0):.4f}, "
+                               f"Std: {training_stats.get('returns_std', 0):.4f}")
+                self.logger.info(f"Training - Win Rate: {win_rate_iter:.1%}, "
+                               f"Avg Reward: {average_reward:.4f}, "
+                               f"Games: {len(game_data)}")
+                self.logger.info(f"Agent Pool - Size: {pool_stats['pool_size']}, "
+                               f"Avg ELO: {pool_stats.get('average_rating', 0):.1f}, "
+                               f"Max ELO: {pool_stats.get('max_rating', 0):.1f}")
+                self.logger.info("=" * 50)
 
             pbar.set_description(pbar_desc)
 
