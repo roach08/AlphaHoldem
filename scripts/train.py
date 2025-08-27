@@ -141,7 +141,7 @@ def main():
 
         logger.info(f"✅ Training completed successfully!")
         logger.info(f"⏱️  Total training time: {training_time:.1f} seconds")
-        logger.info(f"📊 Average time per iteration: {training_time/args.iterations:.2f} seconds")
+        logger.info(f"📊 Average time per iteration: {training_time/iterations:.2f} seconds")
 
         # Log final statistics
         pool_stats = trainer.agent_pool.get_pool_statistics()
