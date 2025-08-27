@@ -148,3 +148,5 @@ alphaholdem/
 ├── requirements.txt      # Minimal dependencies (8 packages)
 └── README.md             # This file
 ```
+
+**Logs: [https://drive.google.com/drive/folders/1oJc3PhZ4teBS5JGm7GF7dPVMwYcvMCdH?usp=sharing](https://drive.google.com/drive/folders/1oJc3PhZ4teBS5JGm7GF7dPVMwYcvMCdH?usp=sharing)**
