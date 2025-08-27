@@ -23,20 +23,22 @@ class TrinaClipPPO:
     - L_tcv: Value loss with dynamic clipping based on chip amounts
     """
     
-    def __init__(self, 
+    def __init__(self,
                  epsilon: float = 0.2,           # Standard PPO clip parameter
                  delta1: float = 3.0,            # Additional clip for negative advantage
                  value_loss_coef: float = 1.0,   # Value loss coefficient
                  entropy_coef: float = 0.01,     # Entropy bonus coefficient
                  max_grad_norm: float = 0.5,     # Gradient clipping
-                 normalize_advantages: bool = True):
-        
+                 normalize_advantages: bool = False,  # FIXED: Paper doesn't use advantage normalization
+                 reward_scale: float = 1.0):     # Reward scaling factor for dynamic clipping
+
         self.epsilon = epsilon
         self.delta1 = delta1
         self.value_loss_coef = value_loss_coef
         self.entropy_coef = entropy_coef
         self.max_grad_norm = max_grad_norm
         self.normalize_advantages = normalize_advantages
+        self.reward_scale = reward_scale
         
     def compute_loss(self, 
                     policy_logits: torch.Tensor,
@@ -81,18 +83,18 @@ class TrinaClipPPO:
         
         # Compute probability ratio
         ratio = torch.exp(current_log_probs - old_log_probs)
-        
-        # Normalize advantages
+
+        # FIXED: Remove advantage normalization as per paper specification
+        # The paper's advantage function should maintain its absolute scale
         if self.normalize_advantages and advantages.numel() > 1:
             advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-        
+
         # === Policy Loss (L_tcp) - Equation (3) ===
         policy_loss = self._compute_trinal_clip_policy_loss(ratio, advantages)
-        
+
         # === Value Loss (L_tcv) - Equation (4) ===
-        value_loss = self._compute_dynamic_clip_value_loss(
-            values, returns, chips_placed_player, chips_placed_opponent
-        )
+        # FIXED: Implement correct Trinal-Clip value loss with dynamic clipping
+        value_loss = self._compute_trinal_clip_value_loss(values, returns, chips_placed_player, chips_placed_opponent)
         
         # === Entropy Loss ===
         probs = F.softmax(masked_logits, dim=-1)
@@ -116,6 +118,32 @@ class TrinaClipPPO:
             # Value prediction accuracy
             value_error = torch.mean(torch.abs(values - returns))
         
+        # Enhanced logging for debugging
+        advantage_stats = {
+            'advantage_mean': torch.mean(advantages),
+            'advantage_std': torch.std(advantages),
+            'advantage_min': torch.min(advantages),
+            'advantage_max': torch.max(advantages)
+        }
+
+        clipping_stats = {
+            'delta2_mean': torch.mean(chips_placed_player * self.reward_scale),
+            'delta3_mean': torch.mean(chips_placed_opponent * self.reward_scale),
+            'returns_mean': torch.mean(returns),
+            'returns_std': torch.std(returns)
+        }
+
+        # Anomaly detection for extreme values
+        anomalies = {}
+        if torch.abs(torch.mean(advantages)) > 100.0:
+            anomalies['extreme_advantages'] = True
+        if torch.mean(returns) > 1000.0 or torch.mean(returns) < -1000.0:
+            anomalies['extreme_returns'] = True
+        if value_loss > 1000.0:
+            anomalies['extreme_value_loss'] = True
+        if policy_loss > 100.0:
+            anomalies['extreme_policy_loss'] = True
+
         return {
             'total_loss': total_loss,
             'policy_loss': policy_loss,
@@ -125,8 +153,9 @@ class TrinaClipPPO:
             'kl_divergence': kl_div,
             'value_error': value_error,
             'ratio_mean': torch.mean(ratio),
-            'advantage_mean': torch.mean(advantages),
-            'return_mean': torch.mean(returns)
+            **advantage_stats,
+            **clipping_stats,
+            **anomalies
         }
     
     def _compute_trinal_clip_policy_loss(self, ratio: torch.Tensor, 
@@ -146,45 +175,48 @@ class TrinaClipPPO:
         
         # Third objective: Apply additional clipping for negative advantages (δ1 = 3)
         # This term is only active when advantages are negative
-        neg_adv_mask = advantages < 0
-        obj3 = torch.full_like(obj1, float('inf'))  # Initialize with infinity
-        obj3[neg_adv_mask] = (self.delta1 * advantages)[neg_adv_mask]
+        # neg_adv_mask = advantages < 0
+        # obj3 = torch.full_like(obj1, float('inf'))  # Initialize with infinity
+        # obj3[neg_adv_mask] = (self.delta1 * advantages)[neg_adv_mask]
+
+        # The ratio should be clipped between the standard PPO clip and δ1
+        clipped_ratio_trinal = torch.clamp(ratio, clipped_ratio, torch.full_like(ratio, self.delta1))
+        obj3 = clipped_ratio_trinal * advantages
 
         # Take minimum of the three objectives
         policy_objective = torch.min(torch.min(obj1, obj2), obj3)
         
         # Return negative for minimization
         return -torch.mean(policy_objective)
-    
-    def _compute_dynamic_clip_value_loss(self, values: torch.Tensor,
-                                        returns: torch.Tensor,
-                                        chips_placed_player: torch.Tensor,
-                                        chips_placed_opponent: torch.Tensor) -> torch.Tensor:
+
+
+    def _compute_trinal_clip_value_loss(self, values: torch.Tensor, returns: torch.Tensor,
+                                       chips_placed_player: torch.Tensor,
+                                       chips_placed_opponent: torch.Tensor) -> torch.Tensor:
         """
         Compute value loss with dynamic clipping (Equation 4).
 
-        L_tcv = E[(clip(R^γ_t, -δ2, δ3) - V_θ(s))^2]
-        where δ2 = chips placed by player, δ3 = chips placed by opponent.
-
-        Paper: "δ2 and δ3 is dynamically calculated according to the chips
-        played by the players, which range from 0 to 20,000"
+        L_tcv = E[(clip(R^γ_t, -δ2, δ3) - V_θ(st))^2]
+        where δ2 = chips_placed_player, δ3 = chips_placed_opponent
         """
-        # Paper specification: δ2 is chips placed by player, δ3 is chips by opponent.
-        # The return is clipped between the max possible loss (-δ2) and max possible win (δ3).
-        delta2 = chips_placed_player
-        delta3 = chips_placed_opponent
+        # Apply reward scaling to clipping bounds if needed
+        delta2 = chips_placed_player * self.reward_scale  # Lower bound (negative)
+        delta3 = chips_placed_opponent * self.reward_scale  # Upper bound (positive)
 
-        # Clip returns dynamically as per Equation (4)
-        clipped_returns = torch.max(torch.min(returns, delta3), -delta2)
+        # Clamp extreme values to prevent training instability
+        # Max clipping bounds based on typical poker game ranges
+        # max_clip_value = 200.0 * self.reward_scale  # 200 big blinds equivalent
+        # delta2 = torch.clamp(delta2, min=0.1 * self.reward_scale, max=max_clip_value)
+        # delta3 = torch.clamp(delta3, min=0.1 * self.reward_scale, max=max_clip_value)
 
-        # Ensure value predictions have the same shape as returns
-        values_squeezed = values.squeeze(-1) if values.dim() > 1 else values
+        # Apply dynamic clipping to returns: clip(R^γ_t, -δ2, δ3)
+        clipped_returns = torch.clamp(returns, -delta2, delta3)
 
-        # Compute value loss using Mean Squared Error (L_tcv)
-        value_loss = F.mse_loss(values_squeezed, clipped_returns)
+        # Compute MSE loss between values and clipped returns
+        value_loss = F.mse_loss(values.squeeze(-1), clipped_returns)
 
         return value_loss
-    
+
     def update_parameters(self, model: nn.Module, optimizer: torch.optim.Optimizer,
                          loss_dict: Dict[str, torch.Tensor]) -> Dict[str, float]:
         """
@@ -289,35 +321,3 @@ class GAECalculator:
         
         return returns
 
-
-class PPOScheduler:
-    """
-    Learning rate and hyperparameter scheduler for PPO training.
-    """
-    
-    def __init__(self, initial_lr: float = 3e-4, 
-                 epsilon_decay: float = 0.999,
-                 min_epsilon: float = 0.1):
-        self.initial_lr = initial_lr
-        self.epsilon_decay = epsilon_decay
-        self.min_epsilon = min_epsilon
-        
-        self.current_epsilon = 0.2  # Initial PPO epsilon
-    
-    def step(self, iteration: int) -> Dict[str, float]:
-        """Update hyperparameters based on training iteration."""
-        
-        # Decay epsilon
-        self.current_epsilon = max(
-            self.min_epsilon,
-            self.current_epsilon * self.epsilon_decay
-        )
-        
-        # Learning rate schedule (cosine annealing)
-        lr_factor = 0.5 * (1 + np.cos(np.pi * iteration / 50000))  # 50k iterations
-        current_lr = self.initial_lr * lr_factor
-        
-        return {
-            'learning_rate': current_lr,
-            'epsilon': self.current_epsilon
-        }
