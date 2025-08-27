@@ -1,13 +1,13 @@
 training:
   iterations: 500
-  batch_size: 16000
+  batch_size: 16000 # 16000
   learning_rate: 0.0003
   gamma: 0.999
   gae_lambda: 0.95
   ppo_epsilon: 0.2
   trinal_clip_delta1: 3
   agent_pool_size: 10
-  entropy_coef: 0.05
+  entropy_coef: 0.01
   k_best: 8
   elo_k_factor: 32.0
   elo_initial_rating: 1500.0
@@ -31,7 +31,7 @@ environment:
   starting_chips: 20000
   big_blind: 100
   small_blind: 50
-  normalize_rewards: false
+  normalize_rewards: true # false
   reward_scale: 0.01
   reward_shaping: true
 

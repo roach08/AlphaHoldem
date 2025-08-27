@@ -6,7 +6,7 @@ training:
   gae_lambda: 0.95
   ppo_epsilon: 0.2
   trinal_clip_delta1: 3
-  entropy_coef: 0.05
+  entropy_coef: 0.01
   agent_pool_size: 8
   k_best: 5
   elo_k_factor: 32.0
@@ -31,10 +31,9 @@ environment:
   starting_chips: 20000
   big_blind: 100
   small_blind: 50
-  normalize_rewards: false
-  reward_scale: 1.0
+  normalize_rewards: true #true
+  reward_scale: 0.01
   reward_shaping: true
-  # intermediate_rewards: false
 
 paths:
   checkpoints_dir: "checkpoints"
