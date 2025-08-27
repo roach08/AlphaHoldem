@@ -91,8 +91,26 @@ class HUNLEnvironment:
         # Validate action
         legal_actions = self.game.get_legal_actions(self.current_player)
         if action_type not in legal_actions:
-            # Invalid action - return negative reward and end episode
-            reward = -1.0
+            # Invalid action - return properly scaled negative reward and end episode
+            # Scale illegal action penalty to match the same scaling as poker rewards
+            if self.reward_shaping:
+                # When reward shaping is enabled, penalty is proportional to current pot
+                # A penalty of -1.0 on this scale is significant (equivalent to losing the pot)
+                illegal_penalty = -1.0
+            else:
+                # When reward shaping is disabled, use big blind normalization like poker rewards
+                # Penalty equivalent to losing 5 big blinds, a significant loss
+                raw_penalty = -5.0 * self.big_blind
+                illegal_penalty = raw_penalty / self.big_blind  # = -5.0
+
+            # Clamp to same range as poker rewards [-10, 10]
+            illegal_penalty = max(-10.0, min(-0.1, illegal_penalty))
+
+            # Apply final scaling if normalization is enabled (same as poker rewards)
+            if self.normalize_rewards:
+                illegal_penalty *= self.reward_scale
+
+            reward = illegal_penalty
             done = True
             info = {'invalid_action': True, 'legal_actions': legal_actions}
             return self._get_observation(), reward, done, info
@@ -109,36 +127,40 @@ class HUNLEnvironment:
         # --- Reward Calculation: Sparse + Optional Intermediate Shaping ---
         reward = 0.0
 
-        # --- Intermediate Reward Shaping ---
-        # 1. Pre-flop discipline rewards
-        if self.discipline_rewards:
-            reward += self._calculate_discipline_reward(player_who_acted, action_type)
-
-        # 2. Pot-winning rewards
-        if self.intermediate_rewards:
-            reward += self._calculate_intermediate_reward(player_who_acted, action_type, game_state)
-
         # Main sparse reward at hand completion
         if self.game.hand_complete:
             # Calculate raw reward (chips won/lost this hand)
             stacks_after_hand = self.game.player_stacks
             raw_reward = stacks_after_hand[player_who_acted] - self.stacks_at_hand_start[player_who_acted]
 
-            # Apply variance reduction if enabled
+            # Apply proper reward normalization to keep rewards in reasonable range
             if self.reward_shaping:
                 # Normalize by pot size to reduce variance
                 pot_size = max(game_state.get('pot_size', self.big_blind), self.big_blind)
                 sparse_reward = raw_reward / pot_size
             else:
-                sparse_reward = raw_reward
+                # Normalize by big blind to keep rewards in reasonable range
+                sparse_reward = raw_reward / self.big_blind
 
-            # Combine sparse reward with any accumulated intermediate rewards
+            # Clamp reward to reasonable range [-10, 10] before further scaling
+            sparse_reward = max(-10.0, min(10.0, sparse_reward))
             reward += sparse_reward
 
             # Track total winnings for the episode (always use raw reward for tracking)
             self.episode_rewards[player_who_acted] += raw_reward
 
-        # Normalize final reward for training stability
+        # --- Intermediate Reward Shaping (applied after main reward normalization) ---
+        # 1. Pre-flop discipline rewards
+        if self.discipline_rewards:
+            intermediate_reward = self._calculate_discipline_reward(player_who_acted, action_type)
+            reward += intermediate_reward
+
+        # 2. Pot-winning rewards
+        if self.intermediate_rewards:
+            intermediate_reward = self._calculate_intermediate_reward(player_who_acted, action_type, game_state)
+            reward += intermediate_reward
+
+        # Apply final scaling for training stability
         if self.normalize_rewards:
             reward *= self.reward_scale
 
@@ -178,8 +200,8 @@ class HUNLEnvironment:
         pot_size = game_state.get('pot_size', 0)
         player_stack = game_state.get('player_stacks', [0, 0])[player_id]
 
-        # Small reward scale (much smaller than typical hand outcomes)
-        reward_scale = 0.1
+        # Small reward scale (normalized relative to big blind, much smaller than main rewards)
+        reward_scale = 0.01  # Reduced from 0.1 to prevent overwhelming main reward
 
         # Reward for winning pot without showdown (good aggressive play)
         if self.game.hand_complete and not hasattr(self.game, 'went_to_showdown'):
@@ -212,6 +234,12 @@ class HUNLEnvironment:
         if not self.game.hand_complete:
             return None
 
+        # Simple check: if one player has more chips than they started with, they won
+        for player_id in range(2):
+            if self.game.player_stacks[player_id] > self.stacks_at_hand_start[player_id]:
+                return player_id
+        return None
+
 
     def _calculate_discipline_reward(self, player_id: int, action_type) -> float:
         """
@@ -240,7 +268,7 @@ class HUNLEnvironment:
             is_junk = True
 
         reward = 0.0
-        reward_scale = 0.05 # Must be very small to not overpower the main reward
+        reward_scale = 0.005  # Much smaller to not overpower the main reward (reduced from 0.05)
 
         # If the hand is junk, reward folding and penalize playing
         if is_junk:
@@ -255,12 +283,6 @@ class HUNLEnvironment:
                     reward -= reward_scale * 2 # Heavier penalty for folding a premium hand
 
         return reward
-
-        # Simple check: if one player has more chips than they started with, they won
-        for player_id in range(2):
-            if self.game.player_stacks[player_id] > self.stacks_at_hand_start[player_id]:
-                return player_id
-        return None
 
     def _start_new_hand(self):
         """Start a new poker hand."""
