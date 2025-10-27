@@ -6,12 +6,12 @@ and statistical analysis of results.
 """
 
 from .evaluator import Evaluator
-from .baselines import SlumbotBaseline, RandomBaseline
+from .baselines import  RandomBaseline #SlumbotBaseline,
 from .metrics import PokerMetrics, StatisticalAnalysis
 
 __all__ = [
     "Evaluator",
-    "SlumbotBaseline",
+    #"SlumbotBaseline",
     "RandomBaseline", 
     "PokerMetrics",
     "StatisticalAnalysis",
