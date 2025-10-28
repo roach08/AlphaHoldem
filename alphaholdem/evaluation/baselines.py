@@ -15,7 +15,8 @@ import logging
 
 from ..environment.hunl_env import HUNLEnvironment
 from ..environment.betting import ActionType
-
+from ..environment.card_utils import HandEvaluator, HandRank
+from ..environment.card_utils import Card, Suit, Rank
 
 class BaselineAgent(ABC):
     """Abstract base class for baseline agents."""
@@ -156,7 +157,7 @@ class TightAggressiveBaseline(BaselineAgent):
 
     def _extract_cards_from_channel(self, channel) -> List[Card]:
         """Extract Card objects from a tensor channel."""
-        from ..environment.card_utils import Card, Suit, Rank
+        
         
         cards = []
         for suit in range(4):
@@ -238,7 +239,7 @@ class TightAggressiveBaseline(BaselineAgent):
         - Made hand strength
         - Drawing potential
         """
-        from ..environment.card_utils import HandEvaluator, HandRank
+        
         
         all_cards = hole_cards + community_cards
         
