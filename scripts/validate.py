@@ -13,6 +13,8 @@ import torch
 import yaml
 import logging
 import json
+import csv
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional
 
@@ -82,6 +84,61 @@ def load_model(model_path: str, config: Dict[str, Any], device: str = 'cuda') ->
 def get_available_baselines():
     """Get list of available baseline names for evaluation."""
     return ['random', 'call_station', 'tight_aggressive']
+
+
+def json_default(value):
+    """Convert common numeric/path values for JSON output."""
+    if hasattr(value, "item"):
+        return value.item()
+    if isinstance(value, Path):
+        return str(value)
+    return str(value)
+
+
+def build_results_summary(results):
+    """Build a compact summary for quick comparison between validation runs."""
+    if not results:
+        return {}
+
+    best_result = max(results, key=lambda item: item["mbb_per_hand"])
+    worst_result = min(results, key=lambda item: item["mbb_per_hand"])
+    return {
+        "opponents_evaluated": len(results),
+        "mean_win_rate": sum(item["win_rate"] for item in results) / len(results),
+        "mean_mbb_per_hand": sum(item["mbb_per_hand"] for item in results) / len(results),
+        "best_opponent_result": {
+            "opponent": best_result["opponent"],
+            "win_rate": best_result["win_rate"],
+            "mbb_per_hand": best_result["mbb_per_hand"],
+        },
+        "worst_opponent_result": {
+            "opponent": worst_result["opponent"],
+            "win_rate": worst_result["win_rate"],
+            "mbb_per_hand": worst_result["mbb_per_hand"],
+        },
+    }
+
+
+def save_results_csv(results, output_path):
+    """Save baseline-level validation results as CSV."""
+    csv_path = Path(output_path).with_suffix(".csv")
+    fieldnames = [
+        "opponent",
+        "games",
+        "wins",
+        "win_rate",
+        "avg_reward",
+        "mbb_per_hand",
+        "avg_game_length",
+        "statistical_significance",
+        "p_value",
+    ]
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for result in results:
+            writer.writerow({key: result.get(key) for key in fieldnames})
+    return csv_path
 
 
 def main():
@@ -198,6 +255,7 @@ def main():
 
     # Save results
     output_data = {
+        'created_at': datetime.now(timezone.utc).isoformat(),
         'model_path': args.model,
         'config_path': args.config,
         'games_per_opponent': args.games,
@@ -207,13 +265,18 @@ def main():
             'best_loss': checkpoint.get('best_loss', 'unknown'),
             'parameters': sum(p.numel() for p in model.parameters())
         },
+        'summary': build_results_summary(all_results),
         'results': all_results
     }
 
     with open(args.output, 'w') as f:
-        json.dump(output_data, f, indent=2)
+        json.dump(output_data, f, indent=2, default=json_default)
+
+    csv_path = save_results_csv(all_results, args.output)
 
     logger.info(f"\n💾 Results saved to: {args.output}")
+
+    logger.info(f"CSV results saved to: {csv_path}")
 
     # Performance assessment
     logger.info("\n🎯 PERFORMANCE ASSESSMENT:")
