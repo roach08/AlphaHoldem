@@ -15,6 +15,9 @@ import os
 import argparse
 import yaml
 import logging
+import json
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from tqdm import tqdm
 
@@ -68,6 +71,48 @@ def update_config_paths(config: dict, output_dir: str):
         Path(path).mkdir(parents=True, exist_ok=True)
 
     return config
+
+
+def json_default(value):
+    """Convert common numeric/path values for JSON output."""
+    if hasattr(value, "item"):
+        return value.item()
+    if isinstance(value, Path):
+        return str(value)
+    return str(value)
+
+
+def save_run_artifacts(trainer, args, config, iterations, training_time, logger):
+    """Save a compact run summary and full metrics history."""
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    metrics_path = output_dir / "metrics_history.json"
+    trainer.metrics_tracker.export_metrics(str(metrics_path))
+
+    summary_path = output_dir / "run_summary.json"
+    summary = {
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "status": "completed",
+        "config_path": str(Path(args.config).resolve()),
+        "output_dir": str(output_dir.resolve()),
+        "requested_iterations": iterations,
+        "completed_iteration": trainer.current_iteration,
+        "training_time_seconds": training_time,
+        "average_time_per_iteration": training_time / iterations if iterations else 0.0,
+        "device": args.device,
+        "resume_checkpoint": args.resume,
+        "total_games_played": trainer.total_games_played,
+        "latest_metrics": trainer.metrics_tracker.get_latest_metrics(),
+        "agent_pool": trainer.agent_pool.get_pool_statistics(),
+        "paths": config.get("paths", {}),
+    }
+
+    with open(summary_path, "w") as f:
+        json.dump(summary, f, indent=2, default=json_default)
+
+    logger.info(f"Metrics history saved to: {metrics_path}")
+    logger.info(f"Run summary saved to: {summary_path}")
 
 
 def main():
@@ -151,6 +196,8 @@ def main():
             logger.info(f"   Average ELO: {pool_stats['average_rating']:.1f}")
             logger.info(f"   Max ELO: {pool_stats['max_rating']:.1f}")
             logger.info(f"   Total games: {pool_stats['total_games']}")
+
+        save_run_artifacts(trainer, args, config, iterations, training_time, logger)
 
         logger.info(f"📁 Checkpoints saved to: {args.output_dir}")
 
