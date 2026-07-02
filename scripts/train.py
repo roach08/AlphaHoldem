@@ -89,6 +89,8 @@ def save_run_artifacts(trainer, args, config, iterations, training_time, logger)
 
     metrics_path = output_dir / "metrics_history.json"
     trainer.metrics_tracker.export_metrics(str(metrics_path))
+    curves_path = output_dir / "training_curves.png"
+    trainer.metrics_tracker.plot_training_curves(str(curves_path))
 
     summary_path = output_dir / "run_summary.json"
     summary = {
@@ -106,12 +108,14 @@ def save_run_artifacts(trainer, args, config, iterations, training_time, logger)
         "latest_metrics": trainer.metrics_tracker.get_latest_metrics(),
         "agent_pool": trainer.agent_pool.get_pool_statistics(),
         "paths": config.get("paths", {}),
+        "training_curves": str(curves_path.resolve()),
     }
 
     with open(summary_path, "w") as f:
         json.dump(summary, f, indent=2, default=json_default)
 
     logger.info(f"Metrics history saved to: {metrics_path}")
+    logger.info(f"Training curves saved to: {curves_path}")
     logger.info(f"Run summary saved to: {summary_path}")
 
 
@@ -177,16 +181,19 @@ def main():
     # Start training
     try:
         logger.info(f"🎯 Starting training for {iterations} iterations...")
+        start_iteration = trainer.current_iteration + 1
         start_time = time.time()
 
         trainer.train(iterations)
 
         end_time = time.time()
         training_time = end_time - start_time
+        completed_iterations = max(0, trainer.current_iteration - start_iteration + 1)
 
         logger.info(f"✅ Training completed successfully!")
         logger.info(f"⏱️  Total training time: {training_time:.1f} seconds")
-        logger.info(f"📊 Average time per iteration: {training_time/iterations:.2f} seconds")
+        if completed_iterations > 0:
+            logger.info(f"📊 Average time per iteration: {training_time/completed_iterations:.2f} seconds")
 
         # Log final statistics
         pool_stats = trainer.agent_pool.get_pool_statistics()

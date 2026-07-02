@@ -1,6 +1,8 @@
 training:
   iterations: 50
   batch_size: 1024
+  ppo_epochs: 4
+  min_rollout_size: 1
   learning_rate: 0.0003
   gamma: 0.999
   gae_lambda: 0.95
