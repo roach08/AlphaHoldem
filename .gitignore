@@ -207,3 +207,7 @@ marimo/_lsp/
 __marimo__/
 
 .vscode/
+
+# Local training artifacts
+checkpoints/
+round_robin_results/
