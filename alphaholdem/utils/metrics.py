@@ -29,17 +29,18 @@ class GameResult:
 @dataclass
 class TrainingMetrics:
     """Training metrics for a single iteration."""
-    iteration: int
-    total_loss: float
-    policy_loss: float
-    value_loss: float
-    entropy: float
-    grad_norm: float
-    learning_rate: float
-    games_played: int
-    win_rate: float
-    average_reward: float
-    training_time: float
+    iteration: int = 0
+    total_loss: Optional[float] = None
+    policy_loss: Optional[float] = None
+    value_loss: Optional[float] = None
+    entropy: Optional[float] = None
+    grad_norm: Optional[float] = None
+    learning_rate: float = 0.0
+    games_played: int = 0
+    win_rate: float = 0.0
+    average_reward: float = 0.0
+    rollout_size: int = 0
+    training_time: float = 0.0
 
 
 class MetricsTracker:
@@ -76,22 +77,24 @@ class MetricsTracker:
         """Update training metrics."""
         training_metric = TrainingMetrics(
             iteration=iteration,
-            total_loss=metrics.get('total_loss', 0.0),
-            policy_loss=metrics.get('policy_loss', 0.0),
-            value_loss=metrics.get('value_loss', 0.0),
-            entropy=metrics.get('entropy', 0.0),
-            grad_norm=metrics.get('grad_norm', 0.0),
+            total_loss=metrics.get('total_loss'),
+            policy_loss=metrics.get('policy_loss'),
+            value_loss=metrics.get('value_loss'),
+            entropy=metrics.get('entropy'),
+            grad_norm=metrics.get('grad_norm'),
             learning_rate=metrics.get('learning_rate', 0.0),
             games_played=metrics.get('games_played', 0),
             win_rate=metrics.get('win_rate', 0.0),
             average_reward=metrics.get('average_reward', 0.0),
+            rollout_size=metrics.get('rollout_size', 0),
             training_time=time.time() - self.last_update_time
         )
         
         self.training_history.append(training_metric)
         
         # Update rolling windows
-        self.loss_history.append(metrics.get('total_loss', 0.0))
+        if metrics.get('total_loss') is not None:
+            self.loss_history.append(metrics.get('total_loss'))
         self.reward_history.append(metrics.get('average_reward', 0.0))
         self.win_rate_history.append(metrics.get('win_rate', 0.0))
         
@@ -117,16 +120,20 @@ class MetricsTracker:
         
         recent_metrics = self.training_history[-min(100, len(self.training_history)):]
         
+        recent_losses = [m.total_loss for m in recent_metrics if m.total_loss is not None and np.isfinite(m.total_loss)]
+
+        elapsed_hours = max((time.time() - self.start_time) / 3600, 1e-12)
+
         return {
             'total_iterations': len(self.training_history),
-            'current_loss': recent_metrics[-1].total_loss if recent_metrics else 0.0,
-            'average_loss_recent': np.mean([m.total_loss for m in recent_metrics]),
-            'loss_trend': self._calculate_trend([m.total_loss for m in recent_metrics]),
+            'current_loss': recent_losses[-1] if recent_losses else None,
+            'average_loss_recent': np.mean(recent_losses) if recent_losses else None,
+            'loss_trend': self._calculate_trend(recent_losses) if recent_losses else "stable",
             'current_win_rate': recent_metrics[-1].win_rate if recent_metrics else 0.0,
             'average_win_rate_recent': np.mean([m.win_rate for m in recent_metrics]),
             'total_games_played': sum(m.games_played for m in self.training_history),
-            'training_time_hours': (time.time() - self.start_time) / 3600,
-            'iterations_per_hour': len(self.training_history) / ((time.time() - self.start_time) / 3600)
+            'training_time_hours': elapsed_hours,
+            'iterations_per_hour': len(self.training_history) / elapsed_hours
         }
     
     def get_game_performance(self) -> Dict[str, Any]:
@@ -244,6 +251,40 @@ class MetricsTracker:
         
         with open(filepath, 'w') as f:
             json.dump(export_data, f, indent=2, default=str)
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return a checkpoint-friendly metrics state."""
+        return {
+            'training_history': [asdict(m) for m in self.training_history],
+            'game_results': [asdict(r) for r in self.game_results],
+            'performance_stats': dict(self.performance_stats),
+            'elo_history': self.elo_history,
+            'start_time': self.start_time,
+            'last_update_time': self.last_update_time,
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]):
+        """Restore metrics from a checkpoint-friendly state."""
+        self.training_history = [
+            TrainingMetrics(**m) for m in state.get('training_history', [])
+        ]
+        self.game_results = [
+            GameResult(**r) for r in state.get('game_results', [])
+        ]
+        self.recent_games = deque(self.game_results[-self.window_size:], maxlen=self.window_size)
+        self.performance_stats = defaultdict(list, state.get('performance_stats', {}))
+        self.elo_history = state.get('elo_history', [])
+        self.start_time = state.get('start_time', time.time())
+        self.last_update_time = state.get('last_update_time', time.time())
+
+        self.loss_history.clear()
+        self.reward_history.clear()
+        self.win_rate_history.clear()
+        for metric in self.training_history[-self.window_size:]:
+            if metric.total_loss is not None and np.isfinite(metric.total_loss):
+                self.loss_history.append(metric.total_loss)
+            self.reward_history.append(metric.average_reward)
+            self.win_rate_history.append(metric.win_rate)
     
     def import_metrics(self, filepath: str):
         """Import metrics from JSON file."""
@@ -265,6 +306,69 @@ class MetricsTracker:
         
         # Reconstruct ELO history
         self.elo_history = data.get('elo_history', [])
+
+        self.loss_history.clear()
+        self.reward_history.clear()
+        self.win_rate_history.clear()
+        for metric in self.training_history[-self.window_size:]:
+            if metric.total_loss is not None and np.isfinite(metric.total_loss):
+                self.loss_history.append(metric.total_loss)
+            self.reward_history.append(metric.average_reward)
+            self.win_rate_history.append(metric.win_rate)
+
+    def plot_training_curves(self, filepath: str):
+        """Plot iteration-level loss, reward, and win-rate curves."""
+        if not self.training_history:
+            return
+
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        iterations = np.array([m.iteration for m in self.training_history])
+
+        def series(name: str):
+            values = []
+            mask = []
+            for metric in self.training_history:
+                value = getattr(metric, name)
+                valid = value is not None and np.isfinite(value)
+                values.append(value if valid else np.nan)
+                mask.append(valid)
+            return np.array(values, dtype=float), np.array(mask, dtype=bool)
+
+        total_loss, total_mask = series('total_loss')
+        policy_loss, policy_mask = series('policy_loss')
+        value_loss, value_mask = series('value_loss')
+        rewards = np.array([m.average_reward for m in self.training_history], dtype=float)
+        win_rates = np.array([m.win_rate for m in self.training_history], dtype=float)
+
+        fig, axes = plt.subplots(3, 1, figsize=(12, 10), sharex=True)
+
+        if total_mask.any():
+            axes[0].plot(iterations[total_mask], total_loss[total_mask], label='total_loss')
+        if policy_mask.any():
+            axes[0].plot(iterations[policy_mask], policy_loss[policy_mask], label='policy_loss')
+        if value_mask.any():
+            axes[0].plot(iterations[value_mask], value_loss[value_mask], label='value_loss')
+        axes[0].set_ylabel('Loss')
+        axes[0].legend()
+        axes[0].grid(True, alpha=0.3)
+
+        axes[1].plot(iterations, rewards, label='average_reward', color='tab:green')
+        axes[1].set_ylabel('Average Reward')
+        axes[1].legend()
+        axes[1].grid(True, alpha=0.3)
+
+        axes[2].plot(iterations, win_rates, label='win_rate', color='tab:orange')
+        axes[2].set_ylabel('Win Rate')
+        axes[2].set_xlabel('Iteration')
+        axes[2].legend()
+        axes[2].grid(True, alpha=0.3)
+
+        fig.tight_layout()
+        fig.savefig(filepath, dpi=150)
+        plt.close(fig)
     
     def reset(self):
         """Reset all metrics."""

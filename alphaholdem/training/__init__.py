@@ -9,7 +9,7 @@ Implements the training algorithms including:
 
 from .ppo_loss import TrinaClipPPO
 from .agent_pool import AgentPool
-from .experience_buffer import ExperienceBuffer
+from .experience_buffer import ExperienceBuffer, OnPolicyRolloutBuffer
 
 # Import SelfPlayTrainer with graceful fallback for MPI issues
 try:
@@ -28,5 +28,6 @@ __all__ = [
     "SelfPlayTrainer",
     "AgentPool",
     "ExperienceBuffer",
+    "OnPolicyRolloutBuffer",
     "SELF_PLAY_AVAILABLE",
 ]

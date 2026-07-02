@@ -24,7 +24,7 @@ from tqdm import tqdm
 from ..models.network import AlphaHoldemNet
 from ..environment.hunl_env import HUNLEnvironment
 from .ppo_loss import TrinaClipPPO, GAECalculator
-from .experience_buffer import ExperienceBuffer
+from .experience_buffer import Experience, OnPolicyRolloutBuffer
 from .agent_pool import AgentPool
 from ..utils.logging import setup_logger
 from ..utils.metrics import MetricsTracker
@@ -44,7 +44,10 @@ class SelfPlayWorker:
             big_blind=config['environment']['big_blind'],
             small_blind=config['environment']['small_blind'],
             normalize_rewards=config['environment']['normalize_rewards'],
-            reward_scale=config['environment']['reward_scale']
+            reward_scale=config['environment']['reward_scale'],
+            reward_shaping=config['environment'].get('reward_shaping', False),
+            intermediate_rewards=config['environment'].get('intermediate_rewards', False),
+            discipline_rewards=config['environment'].get('discipline_rewards', False),
         )
 
         # Game statistics
@@ -65,8 +68,8 @@ class SelfPlayWorker:
         Returns:
             List of game experience dictionaries, including opponent_id for each game
         """
-        # Load main model
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        # Load main model on the trainer-selected device.
+        device = self.device
 
         main_model = AlphaHoldemNet(**self.config['model'], verbose=False)
         main_model.load_state_dict(model_state_dict)
@@ -133,6 +136,7 @@ class SelfPlayWorker:
 
         done = False
         step_count = 0
+        info = {}
         max_steps = 128  # Prevent infinite games
 
         while not done and step_count < max_steps:
@@ -174,6 +178,7 @@ class SelfPlayWorker:
                 value = value.item()
 
             # Store experience (only for main player) - convert numpy to tensors
+            is_main_turn = current_player == main_player
             if current_player == main_player:
                 # Convert numpy arrays to tensors before storing
                 card_tensor_torch = torch.from_numpy(card_tensor).float() if isinstance(card_tensor, np.ndarray) else card_tensor
@@ -197,7 +202,7 @@ class SelfPlayWorker:
             (card_tensor, action_tensor), reward, done, info = self.env.step(action)
 
             # Update chips placed information for dynamic clipping
-            if len(experiences['chips_placed_player']) > 0:
+            if is_main_turn and len(experiences['chips_placed_player']) > 0:
                 # Get total chips placed by each player from game state
                 game_state = self.env.game.get_game_state()
 
@@ -216,9 +221,12 @@ class SelfPlayWorker:
                 chips_placed_p0 = min(chips_placed_p0, max_chips)
                 chips_placed_p1 = min(chips_placed_p1, max_chips)
 
-                # Update the last entry with actual chip amounts
-                experiences['chips_placed_player'][-1] = float(chips_placed_p0)
-                experiences['chips_placed_opponent'][-1] = float(chips_placed_p1)
+                main_chips = chips_placed_p0 if main_player == 0 else chips_placed_p1
+                opponent_chips = chips_placed_p1 if main_player == 0 else chips_placed_p0
+
+                # Update the last main-agent entry with actual chip amounts
+                experiences['chips_placed_player'][-1] = float(main_chips)
+                experiences['chips_placed_opponent'][-1] = float(opponent_chips)
 
             # Store the dense reward for the main player's turn
             if current_player == main_player:
@@ -236,8 +244,26 @@ class SelfPlayWorker:
             if isinstance(experiences[key], list):
                 experiences[key] = experiences[key][:min_len]
 
-        # Determine game result for ELO calculation (win/loss/tie)
         main_player_reward = final_stacks[main_player] - self.env.stacks_at_hand_start[main_player]
+
+        terminal_reward = self._terminal_reward_for_player(main_player, final_stacks)
+        completed_naturally = bool(done)
+        if completed_naturally and experiences['actions']:
+            # If the opponent ended the hand, attach the terminal payoff to the
+            # main agent's last decision so GAE sees a true terminal transition.
+            if not experiences['dones'][-1]:
+                experiences['rewards'][-1] += terminal_reward
+                experiences['dones'][-1] = True
+            else:
+                experiences['dones'][-1] = True
+
+        # Ensure all experience lists have the same length after terminal repair
+        min_len = min(len(lst) for lst in experiences.values() if isinstance(lst, list))
+        for key in experiences:
+            if isinstance(experiences[key], list):
+                experiences[key] = experiences[key][:min_len]
+
+        # Determine game result for ELO calculation (win/loss/tie)
         if main_player_reward > 0:
             main_player_result = 1.0  # Win
         elif main_player_reward < 0:
@@ -251,8 +277,23 @@ class SelfPlayWorker:
             'main_player': main_player,
             'final_stacks': final_stacks,
             'chips_won': main_player_reward,
-            'steps': step_count
+            'steps': step_count,
+            'completed_naturally': completed_naturally,
         }
+
+    def _terminal_reward_for_player(self, player_id: int, final_stacks: List[int]) -> float:
+        """Return terminal payoff in the same scale used by the environment."""
+        raw_reward = final_stacks[player_id] - self.env.stacks_at_hand_start[player_id]
+        if self.env.reward_shaping:
+            pot_size = max(self.env.game.get_game_state().get("pot_size", self.env.big_blind), self.env.big_blind)
+            terminal_reward = raw_reward / pot_size
+        else:
+            terminal_reward = raw_reward / self.env.big_blind
+
+        terminal_reward = max(-10.0, min(10.0, terminal_reward))
+        if self.env.normalize_rewards:
+            terminal_reward *= self.env.reward_scale
+        return float(terminal_reward)
 
 
 class SelfPlayTrainer:
@@ -294,10 +335,8 @@ class SelfPlayTrainer:
             gae_lambda=self.config['training']['gae_lambda']
         )
 
-        self.experience_buffer = ExperienceBuffer(
+        self.rollout_buffer = OnPolicyRolloutBuffer(
             gae_calculator=self.gae_calculator,
-            batch_size=self.config['training']['batch_size'],
-
             device=device
         )
 
@@ -320,7 +359,7 @@ class SelfPlayTrainer:
         self.checkpoint_interval = self.config['training'].get('checkpoint_interval', 100)  # For full state checkpoints
 
         # Training state
-        self.current_iteration = 0
+        self.current_iteration = -1
         self.total_games_played = 0
         self.best_model_path = None
 
@@ -351,10 +390,18 @@ class SelfPlayTrainer:
         Args:
             num_iterations: Number of training iterations to run
         """
-        self.logger.info(f"Starting training for {num_iterations} iterations")
+        start_iteration = self.current_iteration + 1
+        if start_iteration >= num_iterations:
+            self.logger.info(
+                f"Training already reached target iteration {num_iterations}; "
+                f"current iteration is {self.current_iteration}."
+            )
+            return
+
+        self.logger.info(f"Starting training from iteration {start_iteration} to {num_iterations - 1}")
 
         # Create progress bar
-        pbar = tqdm(range(num_iterations), desc="Training", unit="iter")
+        pbar = tqdm(range(start_iteration, num_iterations), desc="Training", unit="iter")
 
         for iteration in pbar:
             self.current_iteration = iteration
@@ -362,13 +409,19 @@ class SelfPlayTrainer:
             # Generate self-play games
             game_data, opponent_elos, unique_opponents_count = self._generate_self_play_games()
 
-            # Process experiences
-            wins_this_iter, average_reward = self._process_game_experiences(game_data)
+            # Process current-iteration on-policy rollout
+            rollout_batch, wins_this_iter, average_reward, rollout_size = self._process_game_experiences(game_data)
 
-            # Update model using off-policy sampling from the replay buffer
+            # Update model using only the current main-agent rollout
             training_stats = {}
-            if self.experience_buffer.current_size > 0:
-                training_stats = self._update_model()
+            min_rollout_size = self.config['training'].get('min_rollout_size', 1)
+            if rollout_batch and rollout_size >= min_rollout_size:
+                training_stats = self._update_model(rollout_batch)
+            elif rollout_size < min_rollout_size:
+                self.logger.warning(
+                    f"Skipping PPO update at iteration {iteration}: rollout_size={rollout_size} "
+                    f"is smaller than min_rollout_size={min_rollout_size}"
+                )
 
 
             # Update metrics for this iteration
@@ -376,6 +429,7 @@ class SelfPlayTrainer:
                 'average_reward': average_reward,
                 'win_rate': wins_this_iter / len(game_data) if len(game_data) > 0 else 0.0,
                 'games_played': len(game_data),
+                'rollout_size': rollout_size,
                 'learning_rate': self.scheduler.get_last_lr()[0],
                 **training_stats  # Add model stats if they exist
             }
@@ -397,12 +451,9 @@ class SelfPlayTrainer:
 
             # Update progress bar with detailed info
             pool_stats = self.agent_pool.get_pool_statistics()
-            buffer_stats = self.experience_buffer.get_statistics()
 
             # Calculate new metrics
-            avg_opp_elo = np.mean(opponent_elos) if opponent_elos else 0
             win_rate_iter = wins_this_iter / len(game_data) if len(game_data) > 0 else 0
-            k_best_count = self.config['training']['k_best']
 
             pbar_desc = f"Iter {iteration:4d}"
             if training_stats:
@@ -414,7 +465,7 @@ class SelfPlayTrainer:
             pbar_desc += f" | Main ELO: {self.main_agent_elo:.0f}"
             pbar_desc += f" | Win Rate: {win_rate_iter:.0%}"
             pbar_desc += f" | Pool: {pool_stats['pool_size']}"
-            pbar_desc += f" | Buffer: {buffer_stats['size']}"
+            pbar_desc += f" | Rollout: {rollout_size}"
 
             # Enhanced logging for debugging
             if training_stats and iteration % self.config['training']['log_interval'] == 0:
@@ -433,16 +484,14 @@ class SelfPlayTrainer:
                                f"Std: {training_stats.get('returns_std', 0):.4f}")
                 self.logger.info(f"Training - Win Rate: {win_rate_iter:.1%}, "
                                f"Avg Reward: {average_reward:.4f}, "
-                               f"Games: {len(game_data)}")
+                               f"Games: {len(game_data)}, "
+                               f"Rollout: {rollout_size}")
                 self.logger.info(f"Agent Pool - Size: {pool_stats['pool_size']}, "
                                f"Avg ELO: {pool_stats.get('average_rating', 0):.1f}, "
                                f"Max ELO: {pool_stats.get('max_rating', 0):.1f}")
                 self.logger.info("=" * 50)
 
             pbar.set_description(pbar_desc)
-
-            print("\n\n")
-            # self.logger.info("-" * 100)
 
         self.logger.info("Training completed")
 
@@ -509,31 +558,40 @@ class SelfPlayTrainer:
         unique_opponents_count = len(set(oid for oid in opponent_ids if oid is not None))
         return game_data, opponent_elos, unique_opponents_count
 
-    def _process_game_experiences(self, game_data: List[Dict[str, Any]]) -> Tuple[int, float]:
-        """Process game data, add to buffer, and return win count and avg reward."""
+    def _process_game_experiences(self, game_data: List[Dict[str, Any]]) -> Tuple[Dict[str, torch.Tensor], int, float, int]:
+        """Build current-iteration rollout batch and return metrics."""
         wins_this_iter = 0
         total_reward_this_iter = 0.0
         num_games = len(game_data)
+        rollout_experiences: List[Experience] = []
 
         for game in game_data:
             experiences = game['experiences']
 
-            # Add experiences to buffer
-            if experiences['actions']:
-                self.experience_buffer.add_episode_data(
-                    card_tensors=experiences['card_tensors'],
-                    action_tensors=experiences['action_tensors'],
-                    actions=experiences['actions'],
-                    rewards=experiences['rewards'],
-                    values=experiences['values'],
-                    log_probs=experiences['log_probs'],
-                    dones=experiences['dones'],
-                    chips_placed_player=experiences['chips_placed_player'],
-                    chips_placed_opponent=experiences['chips_placed_opponent'],
-                    action_masks=experiences['action_masks']
+            if experiences['actions'] and game.get('completed_naturally', False):
+                if experiences['dones'] and experiences['dones'][-1]:
+                    episode_experiences = self.rollout_buffer.build_episode_experiences(
+                        card_tensors=experiences['card_tensors'],
+                        action_tensors=experiences['action_tensors'],
+                        actions=experiences['actions'],
+                        rewards=experiences['rewards'],
+                        values=experiences['values'],
+                        log_probs=experiences['log_probs'],
+                        dones=experiences['dones'],
+                        chips_placed_player=experiences['chips_placed_player'],
+                        chips_placed_opponent=experiences['chips_placed_opponent'],
+                        action_masks=experiences['action_masks']
+                    )
+                    rollout_experiences.extend(episode_experiences)
+                    total_reward_this_iter += experiences['rewards'][-1]
+                else:
+                    self.logger.warning(
+                        "Dropping non-terminal main-agent trajectory from rollout batch."
+                    )
+            elif experiences['actions'] and not game.get('completed_naturally', False):
+                self.logger.warning(
+                    f"Dropping truncated game after {game.get('steps', 0)} steps from rollout batch."
                 )
-                # The final reward is the last one in the list
-                total_reward_this_iter += experiences['rewards'][-1]
 
             # Update ELO ratings based on game result
             self._update_elo_from_game_result(game)
@@ -542,7 +600,8 @@ class SelfPlayTrainer:
                 wins_this_iter += 1
 
         average_reward = total_reward_this_iter / num_games if num_games > 0 else 0.0
-        return wins_this_iter, average_reward
+        rollout_batch = self.rollout_buffer.build_batch(rollout_experiences)
+        return rollout_batch, wins_this_iter, average_reward, len(rollout_experiences)
 
     def _update_elo_from_game_result(self, game: Dict[str, Any]):
         """Update ELO ratings for a single game, attributing the result to the correct opponent."""
@@ -574,47 +633,73 @@ class SelfPlayTrainer:
 
         self.main_agent_chips_won += main_agent_chips_won
 
-    def _update_model(self) -> Dict[str, float]:
+    def _update_model(self, rollout_batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
         """Update model using PPO loss with current iteration experience only."""
         self.model.train()
 
-        # Sample a batch from the experience buffer for off-policy training
-        batch = self.experience_buffer.sample_batch()
+        num_samples = rollout_batch['actions'].shape[0]
+        batch_size = self.config['training']['batch_size']
+        ppo_epochs = self.config['training'].get('ppo_epochs', 4)
+        stats_accumulator = []
 
-        # Compute loss
-        policy_logits, values = self.model(
-            batch['card_tensors'],
-            batch['action_tensors'],
-            batch.get('action_masks')
-        )
+        for _ in range(ppo_epochs):
+            indices = torch.randperm(num_samples, device=self.device)
 
-        loss_dict = self.ppo_loss.compute_loss(
-            policy_logits=policy_logits,
-            values=values,
-            actions=batch['actions'],
-            old_log_probs=batch['log_probs'],
-            advantages=batch['advantages'],
-            returns=batch['returns'],
-            chips_placed_player=batch['chips_placed_player'],
-            chips_placed_opponent=batch['chips_placed_opponent'],
-            action_mask=batch.get('action_masks')
-        )
+            for start in range(0, num_samples, batch_size):
+                mb_idx = indices[start:start + batch_size]
+                batch = {
+                    key: value[mb_idx] if torch.is_tensor(value) else value
+                    for key, value in rollout_batch.items()
+                }
 
-        # Update parameters
-        grad_stats = self.ppo_loss.update_parameters(
-            self.model, self.optimizer, loss_dict
-        )
+                policy_logits, values = self.model(
+                    batch['card_tensors'],
+                    batch['action_tensors'],
+                    batch.get('action_masks')
+                )
+
+                loss_dict = self.ppo_loss.compute_loss(
+                    policy_logits=policy_logits,
+                    values=values,
+                    actions=batch['actions'],
+                    old_log_probs=batch['log_probs'],
+                    advantages=batch['advantages'],
+                    returns=batch['returns'],
+                    chips_placed_player=batch['chips_placed_player'],
+                    chips_placed_opponent=batch['chips_placed_opponent'],
+                    action_mask=batch.get('action_masks')
+                )
+
+                grad_stats = self.ppo_loss.update_parameters(
+                    self.model, self.optimizer, loss_dict
+                )
+
+                stats_accumulator.append({
+                    **{k: v.detach().item() if torch.is_tensor(v) else v for k, v in loss_dict.items()},
+                    **grad_stats
+                })
 
         # Step the scheduler after the optimizer
         self.scheduler.step()
 
-        # Combine statistics
-        training_stats = {
-            **{k: v.item() if torch.is_tensor(v) else v for k, v in loss_dict.items()},
-            **grad_stats
-        }
+        return self._aggregate_training_stats(stats_accumulator)
 
-        return training_stats
+    def _aggregate_training_stats(self, stats: List[Dict[str, Any]]) -> Dict[str, float]:
+        """Average numeric PPO stats across minibatches."""
+        if not stats:
+            return {}
+
+        aggregated = {}
+        keys = set().union(*(item.keys() for item in stats))
+        for key in keys:
+            values = [
+                item[key] for item in stats
+                if isinstance(item.get(key), (int, float, np.floating, np.integer))
+                and not isinstance(item.get(key), bool)
+            ]
+            if values:
+                aggregated[key] = float(np.mean(values))
+        return aggregated
 
     def _update_agent_pool(self):
         """Add historical snapshot of main agent to pool (Paper Algorithm)."""
@@ -646,13 +731,11 @@ class SelfPlayTrainer:
         """Evaluate model and log metrics."""
         # Get pool statistics
         pool_stats = self.agent_pool.get_pool_statistics()
-        buffer_stats = self.experience_buffer.get_statistics()
 
         # Log statistics
         self.logger.info(f"Iteration {self.current_iteration}")
         self.logger.info(f"Games played: {self.total_games_played}")
         self.logger.info(f"Pool size: {pool_stats['pool_size']}")
-        self.logger.info(f"Buffer size: {buffer_stats['size']}")
 
         if pool_stats['pool_size'] > 0:
             self.logger.info(f"Average ELO: {pool_stats['average_rating']:.1f}")
@@ -664,8 +747,15 @@ class SelfPlayTrainer:
         checkpoint = {
             'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
+            'scheduler_state_dict': self.scheduler.state_dict(),
             'iteration': self.current_iteration,
+            'current_iteration': self.current_iteration,
             'total_games_played': self.total_games_played,
+            'main_agent_elo': self.main_agent_elo,
+            'main_agent_games_played': self.main_agent_games_played,
+            'main_agent_wins': self.main_agent_wins,
+            'main_agent_chips_won': self.main_agent_chips_won,
+            'metrics_tracker': self.metrics_tracker.state_dict(),
             'config': self.config
         }
 
@@ -678,7 +768,24 @@ class SelfPlayTrainer:
 
         self.model.load_state_dict(checkpoint['model_state_dict'])
         self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        self.current_iteration = checkpoint['iteration']
-        self.total_games_played = checkpoint['total_games_played']
+        if 'scheduler_state_dict' in checkpoint:
+            self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+            target_t_max = self.config['training']['iterations']
+            if getattr(self.scheduler, 'T_max', target_t_max) != target_t_max:
+                self.scheduler.T_max = target_t_max
+                self.logger.info(f"Adjusted scheduler T_max to target iterations: {target_t_max}")
+        else:
+            self.logger.warning("Checkpoint has no scheduler state; using current scheduler state.")
+
+        self.current_iteration = checkpoint.get('iteration', checkpoint.get('current_iteration', -1))
+        self.total_games_played = checkpoint.get('total_games_played', self.total_games_played)
+        self.main_agent_elo = checkpoint.get('main_agent_elo', self.main_agent_elo)
+        self.main_agent_games_played = checkpoint.get('main_agent_games_played', self.main_agent_games_played)
+        self.main_agent_wins = checkpoint.get('main_agent_wins', self.main_agent_wins)
+        self.main_agent_chips_won = checkpoint.get('main_agent_chips_won', self.main_agent_chips_won)
+        if 'metrics_tracker' in checkpoint:
+            self.metrics_tracker.load_state_dict(checkpoint['metrics_tracker'])
+        else:
+            self.logger.warning("Checkpoint has no metrics tracker state; starting fresh metrics history.")
 
         self.logger.info(f"Loaded checkpoint from iteration {self.current_iteration}")
